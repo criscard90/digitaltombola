@@ -351,7 +351,7 @@ function showFinalClassificone(data) {
 
     // Crea HTML per il classificone
     let classificoneHTML = `
-        <h2 style="color: #fbbf24; margin-bottom: 20px;">🏆 CLASSIFICONE FINALE 🏆</h2>
+        <h2 style="color: #fbbf24; margin-bottom: 20px;">🏆 CLASSIFICA FINALE 🏆</h2>
         <div style="text-align: left; margin-bottom: 20px;">
     `;
 
