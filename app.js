@@ -1,6 +1,6 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
 import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
-import { getFirestore, doc, setDoc, getDoc, updateDoc, arrayUnion, onSnapshot, collection, query, where, limit, increment } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
+import { getFirestore, doc, setDoc, getDoc, updateDoc, deleteDoc, runTransaction, arrayUnion, onSnapshot, collection, query, where, limit, increment } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
 
 const firebaseConfig = {
     apiKey: "AIzaSyBKHBssfqhV1yn6R7s-I7qE9SvB2rVUmO8",
@@ -21,7 +21,6 @@ let currentRoom = null;
 let isHost = false;
 let lastDrawnLength = 0;
 let lastWinnerKey = "";
-let isUpdatingPlayersList = false;
 
 const PRIZE_ORDER = ['ambo', 'terna', 'quaterna', 'cinquina', 'tombola', 'tombolino'];
 const PRIZE_PERCENTAGES = { ambo: 0.08, terna: 0.12, quaterna: 0.16, cinquina: 0.20, tombola: 0.24, tombolino: 0.2 };
@@ -103,38 +102,30 @@ function calculatePrizeAmounts(totalPot) {
     return amounts;
 }
 
-function updatePlayersList(players) {
-    if (isUpdatingPlayersList) return;
-    isUpdatingPlayersList = true;
-
+function updatePlayersList(gameData) {
+    const players = gameData.players || [];
     const container = document.getElementById('players-list');
     container.innerHTML = '<h4>Giocatori:</h4>';
 
-    // Ottieni i dati della stanza per calcolare le vincite
-    getDoc(doc(db, "games", currentRoom)).then(snap => {
-        const gameData = snap.data();
-        const totalPot = (gameData.cardCost || 0) * (gameData.totalCardsSold || 0);
-        const prizeAmounts = calculatePrizeAmounts(totalPot);
+    const totalPot = (gameData.cardCost || 0) * (gameData.totalCardsSold || 0);
+    const prizeAmounts = calculatePrizeAmounts(totalPot);
 
-        players.forEach(p => {
-            const totalWon = calculatePlayerTotalWon(p.name, gameData.winners || {}, prizeAmounts);
-            const div = document.createElement('div');
-            div.className = 'player-item';
-            div.innerHTML = `${p.name} <span>(${p.cards} cartelle) - Vincite: €${totalWon.toFixed(2)}</span>`;
-            container.appendChild(div);
-        });
-
-        isUpdatingPlayersList = false;
-    }).catch(err => {
-        // Fallback senza vincite
-        players.forEach(p => {
-            const div = document.createElement('div');
-            div.className = 'player-item';
-            div.innerHTML = `${p.name} <span>(${p.cards} cartelle)</span>`;
-            container.appendChild(div);
-        });
-        isUpdatingPlayersList = false;
+    players.forEach(p => {
+        const totalWon = calculatePlayerTotalWon(p.name, gameData.winners || {}, prizeAmounts);
+        const div = document.createElement('div');
+        div.className = 'player-item';
+        div.innerHTML = `${p.name} <span>(${p.cards} cartelle) - Vincite: €${totalWon.toFixed(2)}</span>`;
+        container.appendChild(div);
     });
+}
+
+function countParticipantCards(players, hostUid, hostName) {
+    return players.reduce((total, player) => {
+        const isHost = player.uid
+            ? player.uid === hostUid
+            : player.name === hostName;
+        return total + (isHost ? 0 : (player.cards || 0));
+    }, 0);
 }
 
 function calculatePlayerTotalWon(playerName, winners, prizeAmounts) {
@@ -182,17 +173,22 @@ function addBlockToggles(data) {
         input.addEventListener('change', async () => {
             const blockIdx = parseInt(input.getAttribute('data-block'));
             const snap = await getDoc(doc(db, "games", currentRoom));
-            let activeBlocks = snap.data().activeBlocks || [];
+            const gameData = snap.data();
+            let activeBlocks = gameData.activeBlocks || [];
             if(input.checked) {
                 if(!activeBlocks.includes(blockIdx)) activeBlocks.push(blockIdx);
             } else {
                 activeBlocks = activeBlocks.filter(b => b !== blockIdx);
             }
-            // Recalculate totalCardsSold = activeBlocks.length + sum players cards
-            const players = snap.data().players || [];
-            const playerCards = players.reduce((sum, p) => sum + (p.cards || 0), 0);
-            const newTotal = activeBlocks.length + playerCards;
-            await updateDoc(doc(db, "games", currentRoom), { activeBlocks, totalCardsSold: newTotal });
+            const players = (gameData.players || []).map(player => {
+                const isHost = player.uid
+                    ? player.uid === gameData.host
+                    : player.name === auth.currentUser.displayName;
+                return isHost ? { ...player, cards: activeBlocks.length } : player;
+            });
+            const totalCardsSold = activeBlocks.length
+                + countParticipantCards(players, gameData.host, auth.currentUser.displayName);
+            await updateDoc(doc(db, "games", currentRoom), { activeBlocks, players, totalCardsSold });
         });
     });
 }
@@ -228,7 +224,7 @@ function listenToGame() {
         }
 
         handlePrizes(data);
-        updatePlayersList(data.players || []);
+        updatePlayersList(data);
         highlightActiveBlocks(data.activeBlocks || []);
     });
 }
@@ -491,7 +487,8 @@ async function showBlockSelectionModal(cost) {
         await setDoc(doc(db, "games", rID), {
             host: auth.currentUser.uid, drawn: [], status: "playing",
             winners: { ambo:[], terna:[], quaterna:[], cinquina:[], tombola:[], tombolino:[] },
-            currentPrizeIndex: 0, cardCost: cost, activeBlocks, totalCardsSold: activeBlocks.length, players: [{name: auth.currentUser.displayName, cards: activeBlocks.length}]  // Il tabellone ha cartelle attive, il host paga per quelle
+            currentPrizeIndex: 0, cardCost: cost, activeBlocks, totalCardsSold: activeBlocks.length,
+            players: [{uid: auth.currentUser.uid, name: auth.currentUser.displayName, cards: activeBlocks.length}]
         });
         modal.remove();
         joinGame(rID, 0);
@@ -536,7 +533,10 @@ async function joinGame(rID, qty, isResume = false) {
             }
             cardsData.push(cardData);
         }
-        await updateDoc(doc(db, "games", rID), { totalCardsSold: increment(qty), players: arrayUnion({name: auth.currentUser.displayName, cards: qty}) });
+        await updateDoc(doc(db, "games", rID), {
+            totalCardsSold: increment(qty),
+            players: arrayUnion({uid: auth.currentUser.uid, name: auth.currentUser.displayName, cards: qty})
+        });
         localStorage.setItem(`cards_${rID}`, qty);
         localStorage.setItem(`cardsData_${rID}`, JSON.stringify(cardsData));
         renderPlayerCards(cardsData);
@@ -552,10 +552,13 @@ async function joinGame(rID, qty, isResume = false) {
 
     localStorage.setItem('activeRoom', rID);
     if(isHost) {
+        document.getElementById('btn-leave').classList.add('hidden');
         document.getElementById('player-area').classList.add('hidden');
         document.getElementById('host-controls').classList.remove('hidden');
         document.getElementById('btn-terminate').classList.remove('hidden');
     } else {
+        document.getElementById('btn-leave').classList.remove('hidden');
+        document.getElementById('btn-terminate').classList.add('hidden');
         document.getElementById('player-area').classList.remove('hidden');
         document.getElementById('board-area').classList.add('hidden');
         document.getElementById('extraction-area').classList.add('hidden'); // Players see only their cards
@@ -593,14 +596,41 @@ document.getElementById('btn-extract').addEventListener('click', async () => {
     setTimeout(() => btn.disabled = false, 2000);
 });
 
-document.getElementById('btn-leave').addEventListener('click', () => {
+document.getElementById('btn-leave').addEventListener('click', async () => {
+    if(isHost || !currentRoom) return;
+
+    const roomRef = doc(db, "games", currentRoom);
+    await runTransaction(db, async transaction => {
+        const snap = await transaction.get(roomRef);
+        if(!snap.exists()) return;
+
+        const gameData = snap.data();
+        const players = gameData.players || [];
+        const playerIndex = players.findIndex(player => player.uid === auth.currentUser.uid);
+        const legacyPlayerIndex = playerIndex === -1
+            ? players.findIndex(player => !player.uid && player.name === auth.currentUser.displayName)
+            : -1;
+        const indexToRemove = playerIndex === -1 ? legacyPlayerIndex : playerIndex;
+        if(indexToRemove === -1) return;
+
+        const updatedPlayers = players.filter((_, index) => index !== indexToRemove);
+        const activeBlocks = gameData.activeBlocks || [];
+        const totalCardsSold = activeBlocks.length
+            + countParticipantCards(updatedPlayers, gameData.host, auth.currentUser.displayName);
+
+        transaction.update(roomRef, { players: updatedPlayers, totalCardsSold });
+    });
+
     localStorage.removeItem('activeRoom');
+    localStorage.removeItem(`cards_${currentRoom}`);
+    localStorage.removeItem(`cardsData_${currentRoom}`);
     location.reload();
 });
 
 document.getElementById('btn-terminate').addEventListener('click', async () => {
-    if(confirm("Chiudere la stanza per tutti?")) {
-        await updateDoc(doc(db, "games", currentRoom), { status: "finished" });
+    if(isHost && currentRoom && confirm("Chiudere e cancellare la stanza per tutti?")) {
+        await deleteDoc(doc(db, "games", currentRoom));
+        localStorage.removeItem('activeRoom');
         location.reload();
     }
 });
