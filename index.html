@@ -20,6 +20,19 @@
             </div>
         </div>
 
+        <div id="room-error-overlay" class="hidden" role="alertdialog" aria-modal="true" aria-labelledby="room-error-title">
+            <div class="room-error-modal">
+                <span class="material-icons-round room-error-icon" aria-hidden="true">error_outline</span>
+                <h2 id="room-error-title">Ops, qualcosa è andato storto</h2>
+                <p>Non siamo riusciti a chiudere la stanza. Controlla la connessione e le regole Firestore, poi riprova.</p>
+                <details>
+                    <summary>Dettagli dell'errore</summary>
+                    <p id="room-error-details"></p>
+                </details>
+                <button id="btn-close-room-error" class="btn-main">Ho capito</button>
+            </div>
+        </div>
+
         <div id="join-modal" class="hidden">
             <div class="modal-content">
                 <h3>Unisciti alla stanza <span id="modal-room-code"></span></h3>

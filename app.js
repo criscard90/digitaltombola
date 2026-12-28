@@ -19,6 +19,7 @@ const provider = new GoogleAuthProvider();
 
 let currentRoom = null;
 let isHost = false;
+let isClosingRoom = false;
 let lastDrawnLength = 0;
 let lastWinnerKey = "";
 
@@ -204,6 +205,7 @@ function listenToGame() {
     onSnapshot(doc(db, "games", currentRoom), async (snap) => {
         const data = snap.data();
         if(!data || data.status === "finished") {
+            if(!data && isHost && isClosingRoom) return;
             localStorage.removeItem('activeRoom');
             location.reload();
             return;
@@ -630,11 +632,27 @@ document.getElementById('btn-leave').addEventListener('click', async () => {
     location.reload();
 });
 
+document.getElementById('btn-close-room-error').addEventListener('click', () => {
+    document.getElementById('room-error-overlay').classList.add('hidden');
+});
+
 document.getElementById('btn-terminate').addEventListener('click', async () => {
     if(isHost && currentRoom && confirm("Chiudere e cancellare la stanza per tutti?")) {
-        await deleteDoc(doc(db, "games", currentRoom));
-        localStorage.removeItem('activeRoom');
-        location.reload();
+        const btn = document.getElementById('btn-terminate');
+        btn.disabled = true;
+        isClosingRoom = true;
+        try {
+            await deleteDoc(doc(db, "games", currentRoom));
+            localStorage.removeItem('activeRoom');
+            location.reload();
+        } catch(error) {
+            isClosingRoom = false;
+            btn.disabled = false;
+            console.error("Errore durante la chiusura della stanza:", error);
+            document.getElementById('room-error-details').textContent =
+                error instanceof Error ? error.message : String(error);
+            document.getElementById('room-error-overlay').classList.remove('hidden');
+        }
     }
 });
 

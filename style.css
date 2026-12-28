@@ -185,6 +185,69 @@ button { cursor: pointer; border: none; font-family: inherit; transition: 0.2s; 
     visibility: hidden; 
 }
 
+#room-error-overlay:not(.hidden) {
+    display: flex;
+}
+
+#room-error-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 10000;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    box-sizing: border-box;
+    background: rgba(2, 6, 23, 0.82);
+    backdrop-filter: blur(8px);
+    animation: fadeInOverlay 0.25s ease-out;
+}
+
+.room-error-modal {
+    width: min(100%, 440px);
+    padding: 32px;
+    box-sizing: border-box;
+    border: 1px solid rgba(251, 191, 36, 0.35);
+    border-radius: 24px;
+    background: linear-gradient(145deg, #1e293b, #0f172a);
+    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.55), 0 0 35px rgba(239, 68, 68, 0.12);
+    text-align: center;
+}
+
+.room-error-icon {
+    color: #fbbf24;
+    font-size: 3rem;
+}
+
+.room-error-modal h2 {
+    margin: 12px 0;
+    font-size: 1.35rem;
+}
+
+.room-error-modal > p,
+.room-error-modal details {
+    color: var(--text-secondary);
+    line-height: 1.55;
+}
+
+.room-error-modal details {
+    margin: 18px 0;
+    text-align: left;
+    font-size: 0.85rem;
+}
+
+.room-error-modal summary {
+    color: var(--accent);
+    cursor: pointer;
+}
+
+#room-error-details {
+    overflow-wrap: anywhere;
+}
+
+.room-error-modal .btn-main {
+    margin-top: 20px;
+}
+
 @keyframes modalPop {
     to { transform: scale(1); }
 }
