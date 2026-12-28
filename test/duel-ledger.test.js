@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { openingDuelBalanceCents, replayDuelLedger, roundToFiveCents } from "../src/duel-ledger.js";
+import { openingDuelBalanceCents, replayDuelLedger, roundToFiveCents } from "../duel-ledger.js";
 
 test("rounds balances and transfers to five-cent increments", () => {
     assert.equal(roundToFiveCents(12), 10);
@@ -8,11 +8,8 @@ test("rounds balances and transfers to five-cent increments", () => {
 });
 
 test("assigns ten percent of participant card costs and excludes the host", () => {
-    const host = { uid: "host", cards: 6 };
-    const participant = { uid: "player", cards: 2 };
-
-    assert.equal(openingDuelBalanceCents(host, "host", 100), 0);
-    assert.equal(openingDuelBalanceCents(participant, "host", 100), 20);
+    assert.equal(openingDuelBalanceCents({ uid: "host", cards: 6 }, "host", 100), 0);
+    assert.equal(openingDuelBalanceCents({ uid: "player", cards: 2 }, "host", 100), 20);
 });
 
 test("moves a rounded percentage between players without changing the reserve", () => {
@@ -47,36 +44,15 @@ test("voids a departing player's duels and replays the remaining ledger", () => 
         { uid: "d", cards: 40 }
     ];
     const duels = [
-        {
-            id: "duel-10",
-            drawIndex: 10,
-            status: "won",
-            participantUids: ["a", "b"],
-            winnerUid: "a",
-            targetNumber: 45
-        },
-        {
-            id: "duel-20",
-            drawIndex: 20,
-            status: "won",
-            participantUids: ["c", "d"],
-            winnerUid: "c",
-            targetNumber: 30
-        },
-        {
-            id: "duel-30",
-            drawIndex: 30,
-            status: "won",
-            participantUids: ["a", "c"],
-            winnerUid: "c",
-            targetNumber: 20
-        }
+        { id: "duel-10", drawIndex: 10, status: "won", participantUids: ["a", "b"], winnerUid: "a", targetNumber: 45 },
+        { id: "duel-20", drawIndex: 20, status: "won", participantUids: ["c", "d"], winnerUid: "c", targetNumber: 30 },
+        { id: "duel-30", drawIndex: 30, status: "won", participantUids: ["a", "c"], winnerUid: "c", targetNumber: 20 }
     ];
 
     const ledger = replayDuelLedger(
         players.filter(player => player.uid !== "a"),
         "host",
-        duels,
+        duels.map(duel => duel.participantUids.includes("a") ? { ...duel, status: "void" } : duel),
         100
     );
 

@@ -1,8 +1,9 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
 import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
-import { getFirestore, doc, setDoc, getDoc, updateDoc, arrayUnion, onSnapshot, collection, query, where, limit } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
-import { getFunctions, httpsCallable } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-functions.js";
+import { getFirestore, doc, setDoc, getDoc, updateDoc, arrayUnion, onSnapshot, collection, query, where, limit, runTransaction, serverTimestamp, Timestamp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
 import { calculatePrizeAmounts, PRIZE_ORDER, splitPrizeAmount } from "./prizes.js";
+import { openingDuelBalanceCents, replayDuelLedger } from "./duel-ledger.js";
+import { getDuelOutcome } from "./duel-outcome.js";
 
 const firebaseConfig = {
     apiKey: "AIzaSyBKHBssfqhV1yn6R7s-I7qE9SvB2rVUmO8",
@@ -17,7 +18,6 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app);
-const functions = getFunctions(app);
 const provider = new GoogleAuthProvider();
 
 let currentRoom = null;
@@ -25,12 +25,14 @@ let isHost = false;
 let isClosingRoom = false;
 let lastDrawnLength = 0;
 let lastWinnerKey = "";
+let duelStartQueue = Promise.resolve();
 let duelUnsubscribers = [];
 let duelCountdownInterval = null;
 let duelCloseTimeout = null;
 let displayedDuelId = null;
 let answeredDuelId = null;
 let finishRequestedDuelId = null;
+const DUEL_DURATION_MS = 8000;
 
 const BOARD_BLOCKS = [
     [1,2,3,4,5, 11,12,13,14,15, 21,22,23,24,25],
@@ -163,10 +165,7 @@ function addBlockToggles(data) {
             const activeBlocks = Array.from(container.querySelectorAll('input:checked'))
                 .map(checkbox => parseInt(checkbox.getAttribute('data-block')));
             try {
-                await httpsCallable(functions, 'updateHostActiveBlocks')({
-                    roomId: currentRoom,
-                    activeBlocks
-                });
+                await updateHostActiveBlocks(activeBlocks);
             } catch(error) {
                 input.checked = !input.checked;
                 showAppError("Non è stato possibile aggiornare le cartelle attive.", error);
@@ -195,6 +194,473 @@ function stopDuelTimers() {
     if(duelCloseTimeout) clearTimeout(duelCloseTimeout);
     duelCountdownInterval = null;
     duelCloseTimeout = null;
+}
+
+function getDuelId(drawIndex, drawNumber) {
+    return `draw-${drawIndex}-${drawNumber}`;
+}
+
+function getDuelEntries(roomId, drawn) {
+    return drawn.flatMap((number, index) => {
+        if(number % 10 !== 0) return [];
+        const id = getDuelId(index + 1, number);
+        return [{
+            id,
+            drawIndex: index + 1,
+            ref: doc(db, "games", roomId, "duels", id)
+        }];
+    });
+}
+
+function chooseRandom(items, count) {
+    const shuffled = [...items];
+    for(let i = shuffled.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    return shuffled.slice(0, count);
+}
+
+function makeBalancesMap(balancesCents) {
+    return Object.fromEntries(
+        Object.entries(balancesCents).map(([uid, cents]) => [uid, cents])
+    );
+}
+
+async function joinRoom(roomId, quantity) {
+    if(!Number.isInteger(quantity) || quantity < 1 || quantity > 6) {
+        throw new Error("Scegli da 1 a 6 cartelle.");
+    }
+
+    const roomRef = doc(db, "games", roomId);
+    return runTransaction(db, async transaction => {
+        const roomSnapshot = await transaction.get(roomRef);
+        if(!roomSnapshot.exists()) throw new Error("La stanza non esiste più.");
+
+        const game = roomSnapshot.data();
+        if(game.status !== "playing") throw new Error("La partita non è aperta.");
+        if(game.host === auth.currentUser.uid) throw new Error("L'host non può entrare come partecipante.");
+
+        const players = game.players || [];
+        let playerIndex = players.findIndex(player => player.uid === auth.currentUser.uid);
+        if(playerIndex === -1) {
+            const legacyMatches = players
+                .map((player, index) => ({ player, index }))
+                .filter(({ player }) => !player.uid && player.name === auth.currentUser.displayName);
+            if(legacyMatches.length > 1) throw new Error("Non riesco a identificare la tua vecchia iscrizione.");
+            if(legacyMatches.length === 1) playerIndex = legacyMatches[0].index;
+        }
+
+        const alreadyJoined = playerIndex !== -1;
+        const updatedPlayers = [...players];
+        const player = alreadyJoined
+            ? { ...players[playerIndex], uid: auth.currentUser.uid }
+            : { uid: auth.currentUser.uid, name: auth.currentUser.displayName, cards: quantity };
+        if(alreadyJoined) updatedPlayers[playerIndex] = player;
+        else updatedPlayers.push(player);
+
+        const duelBalances = { ...(game.duelBalances || {}) };
+        if(!Object.hasOwn(duelBalances, auth.currentUser.uid)) {
+            duelBalances[auth.currentUser.uid] = openingDuelBalanceCents(
+                player,
+                game.host,
+                Math.round((game.cardCost || 0) * 100)
+            );
+        }
+        const duelReserveCents = Object.values(duelBalances)
+            .reduce((total, balance) => total + Number(balance || 0), 0);
+        const totalCardsSold = (game.activeBlocks || []).length + updatedPlayers.reduce(
+            (total, entry) => total + (entry.uid === game.host ? 0 : (entry.cards || 0)),
+            0
+        );
+
+        transaction.update(roomRef, {
+            players: updatedPlayers,
+            totalCardsSold,
+            duelBalances,
+            duelReserveCents
+        });
+        return { alreadyJoined, quantity: player.cards || quantity };
+    });
+}
+
+async function updateHostActiveBlocks(activeBlocks) {
+    if(
+        !Array.isArray(activeBlocks) ||
+        activeBlocks.some(index => !Number.isInteger(index) || index < 0 || index > 5) ||
+        new Set(activeBlocks).size !== activeBlocks.length
+    ) {
+        throw new Error("Selezione cartelle non valida.");
+    }
+
+    const roomRef = doc(db, "games", currentRoom);
+    return runTransaction(db, async transaction => {
+        const roomSnapshot = await transaction.get(roomRef);
+        if(!roomSnapshot.exists()) throw new Error("La stanza non esiste più.");
+        const game = roomSnapshot.data();
+        if(game.host !== auth.currentUser.uid) throw new Error("Solo l'host può cambiare le cartelle attive.");
+
+        const hostName = auth.currentUser.displayName;
+        const hasHostUid = (game.players || []).some(player => player.uid === auth.currentUser.uid);
+        const hostEntries = (game.players || []).filter(player => hasHostUid
+            ? player.uid === auth.currentUser.uid
+            : !player.uid && player.name === hostName
+        );
+        if(hostEntries.length > 1) throw new Error("Non riesco a identificare la cartella dell'host.");
+
+        const players = (game.players || []).map(player =>
+            player.uid === auth.currentUser.uid || (!hasHostUid && !player.uid && player.name === hostName)
+                ? { ...player, uid: auth.currentUser.uid, cards: activeBlocks.length }
+                : player
+        );
+        if(hostEntries.length === 0) {
+            players.push({ uid: auth.currentUser.uid, name: hostName, cards: activeBlocks.length });
+        }
+        const totalCardsSold = activeBlocks.length + players.reduce(
+            (total, player) => total + (player.uid === auth.currentUser.uid ? 0 : (player.cards || 0)),
+            0
+        );
+        transaction.update(roomRef, { activeBlocks, players, totalCardsSold });
+        return { totalCardsSold };
+    });
+}
+
+async function leaveRoom(roomId) {
+    const roomRef = doc(db, "games", roomId);
+    return runTransaction(db, async transaction => {
+        const roomSnapshot = await transaction.get(roomRef);
+        if(!roomSnapshot.exists()) return { alreadyLeft: true };
+
+        const game = roomSnapshot.data();
+        if(game.host === auth.currentUser.uid) throw new Error("L'host può solo chiudere la stanza.");
+
+        const players = game.players || [];
+        let playerIndex = players.findIndex(player => player.uid === auth.currentUser.uid);
+        if(playerIndex === -1) {
+            const legacyIndexes = players
+                .map((player, index) => ({ player, index }))
+                .filter(({ player }) => !player.uid && player.name === auth.currentUser.displayName)
+                .map(({ index }) => index);
+            if(legacyIndexes.length > 1) throw new Error("Non riesco a identificare il partecipante.");
+            if(legacyIndexes.length === 1) playerIndex = legacyIndexes[0];
+        }
+        if(playerIndex === -1) return { alreadyLeft: true };
+
+        const player = players[playerIndex];
+        const updatedPlayers = players.filter((_, index) => index !== playerIndex);
+        const hostName = players.find(entry => entry.uid === game.host)?.name
+            || players.find(entry => !entry.uid)?.name;
+        const totalParticipantCards = updatedPlayers.reduce((total, entry) => {
+            const isHost = entry.uid === game.host || (!entry.uid && entry.name === hostName);
+            return total + (isHost ? 0 : (entry.cards || 0));
+        }, 0);
+        const duelEntries = getDuelEntries(roomId, game.drawn || []);
+        const duelSnapshots = await Promise.all(duelEntries.map(entry => transaction.get(entry.ref)));
+        const duels = duelSnapshots
+            .map((snapshot, index) => snapshot.exists()
+                ? { id: duelEntries[index].id, ref: duelEntries[index].ref, ...snapshot.data() }
+                : null)
+            .filter(Boolean);
+        const voidedDuels = player.uid
+            ? duels.filter(duel => (duel.participantUids || []).includes(auth.currentUser.uid))
+            : [];
+        const adjustedDuels = duels.map(duel =>
+            voidedDuels.some(voided => voided.id === duel.id)
+                ? { ...duel, status: "void", winnerUid: null, transferCents: 0 }
+                : duel
+        );
+        const ledger = replayDuelLedger(
+            updatedPlayers,
+            game.host,
+            adjustedDuels,
+            Math.round((game.cardCost || 0) * 100)
+        );
+
+        transaction.update(roomRef, {
+            players: updatedPlayers,
+            totalCardsSold: (game.activeBlocks || []).length + totalParticipantCards,
+            duelBalances: makeBalancesMap(ledger.balancesCents),
+            duelReserveCents: ledger.reserveCents,
+            ...(voidedDuels.some(duel => duel.id === game.duelActiveId) ? { duelActiveId: null } : {})
+        });
+        for(const duel of duels) {
+            if((duel.participantUids || []).includes(auth.currentUser.uid)) {
+                transaction.update(duel.ref, {
+                    status: "void",
+                    winnerUid: null,
+                    transferCents: 0,
+                    targetNumber: null,
+                    voidedAt: serverTimestamp()
+                });
+                transaction.delete(doc(db, "games", roomId, "duelSecrets", duel.id));
+                transaction.set(doc(db, "games", roomId, "duelHostViews", duel.id), {
+                    status: "void",
+                    winnerUid: null,
+                    winnerName: null,
+                    targetNumber: null
+                }, { merge: true });
+            } else if(duel.status === "won") {
+                transaction.update(duel.ref, {
+                    transferCents: ledger.transferCentsByDuelId[duel.id] || 0
+                });
+            }
+        }
+        return { alreadyLeft: false };
+    });
+}
+
+async function closeRoom(roomId) {
+    const roomRef = doc(db, "games", roomId);
+    return runTransaction(db, async transaction => {
+        const roomSnapshot = await transaction.get(roomRef);
+        if(!roomSnapshot.exists()) return { alreadyClosed: true };
+        const game = roomSnapshot.data();
+        if(game.host !== auth.currentUser.uid) throw new Error("Solo l'host può chiudere la stanza.");
+
+        for(const entry of getDuelEntries(roomId, game.drawn || [])) {
+            transaction.delete(entry.ref);
+            transaction.delete(doc(db, "games", roomId, "duelSecrets", entry.id));
+            transaction.delete(doc(db, "games", roomId, "duelHostViews", entry.id));
+        }
+        transaction.delete(roomRef);
+        return { alreadyClosed: false };
+    });
+}
+
+async function startDuelForDraw(roomId, drawIndex, drawNumber) {
+    const roomRef = doc(db, "games", roomId);
+    const duelId = getDuelId(drawIndex, drawNumber);
+    const duelRef = doc(db, "games", roomId, "duels", duelId);
+    const secretRef = doc(db, "games", roomId, "duelSecrets", duelId);
+    const hostViewRef = doc(db, "games", roomId, "duelHostViews", duelId);
+
+    return runTransaction(db, async transaction => {
+        const roomSnapshot = await transaction.get(roomRef);
+        if(!roomSnapshot.exists()) return;
+        const game = roomSnapshot.data();
+        const drawn = game.drawn || [];
+        if(
+            game.host !== auth.currentUser.uid ||
+            game.status !== "playing" ||
+            drawn[drawIndex - 1] !== drawNumber ||
+            drawNumber % 10 !== 0
+        ) return;
+
+        const duelSnapshot = await transaction.get(duelRef);
+        if(duelSnapshot.exists()) return;
+
+        let activeDuel = null;
+        let activeSecret = null;
+        let activeHostViewRef = null;
+        if(game.duelActiveId) {
+            const activeRef = doc(db, "games", roomId, "duels", game.duelActiveId);
+            const activeSecretRef = doc(db, "games", roomId, "duelSecrets", game.duelActiveId);
+            activeHostViewRef = doc(db, "games", roomId, "duelHostViews", game.duelActiveId);
+            const [activeSnapshot, secretSnapshot] = await Promise.all([
+                transaction.get(activeRef),
+                transaction.get(activeSecretRef),
+                transaction.get(activeHostViewRef)
+            ]);
+            activeDuel = activeSnapshot.exists() ? { ref: activeRef, ...activeSnapshot.data() } : null;
+            activeSecret = secretSnapshot.exists() ? secretSnapshot.data() : null;
+        }
+
+        const now = Date.now();
+        const duelBalances = { ...(game.duelBalances || {}) };
+        for(const player of game.players || []) {
+            if(player.uid && player.uid !== game.host && !Object.hasOwn(duelBalances, player.uid)) {
+                duelBalances[player.uid] = openingDuelBalanceCents(
+                    player,
+                    game.host,
+                    Math.round((game.cardCost || 0) * 100)
+                );
+            }
+        }
+        const duelReserveCents = Object.values(duelBalances)
+            .reduce((total, balance) => total + Number(balance || 0), 0);
+        const rootUpdate = {
+            duelBalances,
+            duelReserveCents
+        };
+
+        if(activeDuel?.status === "active" && activeDuel.expiresAt?.toMillis() > now) {
+            transaction.set(duelRef, {
+                drawIndex,
+                drawNumber,
+                participantUids: [],
+                participantNames: [],
+                options: [],
+                status: "skipped",
+                skipReason: "another-duel-active",
+                createdAt: serverTimestamp()
+            });
+            transaction.update(roomRef, rootUpdate);
+            return;
+        }
+        if(activeDuel?.status === "active") {
+            transaction.update(activeDuel.ref, {
+                status: "expired",
+                targetNumber: activeSecret?.targetNumber ?? null
+            });
+            transaction.set(activeHostViewRef, {
+                status: "expired",
+                targetNumber: activeSecret?.targetNumber ?? null
+            }, { merge: true });
+        }
+
+        const eligiblePlayers = (game.players || []).filter(player =>
+            player.uid && player.uid !== game.host && (player.cards || 0) > 0
+        );
+        const availableNumbers = Array.from({ length: 90 }, (_, index) => index + 1)
+            .filter(number => !drawn.includes(number));
+        if(eligiblePlayers.length < 2 || availableNumbers.length < 3) {
+            transaction.set(duelRef, {
+                drawIndex,
+                drawNumber,
+                participantUids: [],
+                participantNames: [],
+                options: [],
+                status: "skipped",
+                skipReason: eligiblePlayers.length < 2 ? "not-enough-players" : "not-enough-numbers",
+                createdAt: serverTimestamp()
+            });
+            if(game.duelActiveId) rootUpdate.duelActiveId = null;
+            transaction.update(roomRef, rootUpdate);
+            return;
+        }
+
+        const [first, second] = chooseRandom(eligiblePlayers, 2);
+        const options = chooseRandom(availableNumbers, 3);
+        const targetNumber = options[Math.floor(Math.random() * options.length)];
+        const expiresAt = Timestamp.fromMillis(now + DUEL_DURATION_MS);
+        const duelData = {
+            drawIndex,
+            drawNumber,
+            participantUids: [first.uid, second.uid],
+            participantNames: [first.name, second.name],
+            options,
+            status: "active",
+            answersByUid: {},
+            createdAt: serverTimestamp(),
+            expiresAt
+        };
+        transaction.set(duelRef, duelData);
+        transaction.set(secretRef, { targetNumber, createdAt: serverTimestamp() });
+        transaction.set(hostViewRef, {
+            drawIndex,
+            drawNumber,
+            participantNames: [first.name, second.name],
+            options,
+            targetNumber,
+            status: "active",
+            createdAt: serverTimestamp(),
+            expiresAt
+        });
+        transaction.update(roomRef, { ...rootUpdate, duelActiveId: duelId });
+    });
+}
+
+async function submitDuelAnswer(duelId, answer) {
+    const roomRef = doc(db, "games", currentRoom);
+    const duelRef = doc(db, "games", currentRoom, "duels", duelId);
+    return runTransaction(db, async transaction => {
+        const [roomSnapshot, duelSnapshot] = await Promise.all([
+            transaction.get(roomRef),
+            transaction.get(duelRef)
+        ]);
+        if(!roomSnapshot.exists() || !duelSnapshot.exists()) throw new Error("Il duello non è più disponibile.");
+
+        const game = roomSnapshot.data();
+        const duel = duelSnapshot.data();
+        const uid = auth.currentUser.uid;
+        if(!(duel.participantUids || []).includes(uid)) throw new Error("Non sei stato selezionato per questo duello.");
+        if(duel.status !== "active" || game.duelActiveId !== duelId) throw new Error("Il duello è già terminato.");
+        if(duel.expiresAt.toMillis() <= Date.now()) throw new Error("Il tempo per rispondere è scaduto.");
+        if(!(duel.options || []).includes(answer)) throw new Error("Risposta non valida.");
+        if(Object.hasOwn(duel.answersByUid || {}, uid)) throw new Error("Hai già inviato la risposta.");
+
+        transaction.update(duelRef, {
+            answersByUid: {
+                ...(duel.answersByUid || {}),
+                [uid]: { answer, submittedAt: serverTimestamp() }
+            }
+        });
+    });
+}
+
+async function resolveDuel(duelId) {
+    const roomRef = doc(db, "games", currentRoom);
+    const duelRef = doc(db, "games", currentRoom, "duels", duelId);
+    const secretRef = doc(db, "games", currentRoom, "duelSecrets", duelId);
+    const hostViewRef = doc(db, "games", currentRoom, "duelHostViews", duelId);
+
+    return runTransaction(db, async transaction => {
+        const roomSnapshot = await transaction.get(roomRef);
+        if(!roomSnapshot.exists()) return false;
+        const game = roomSnapshot.data();
+        if(game.host !== auth.currentUser.uid) throw new Error("Solo l'host può concludere il duello.");
+        const duelEntries = getDuelEntries(currentRoom, game.drawn || []);
+        const duelSnapshots = await Promise.all(duelEntries.map(entry => transaction.get(entry.ref)));
+        const secretSnapshot = await transaction.get(secretRef);
+        const hostViewSnapshot = await transaction.get(hostViewRef);
+        const currentSnapshot = duelSnapshots[duelEntries.findIndex(entry => entry.id === duelId)];
+        if(!currentSnapshot?.exists() || !secretSnapshot.exists()) return false;
+
+        const duel = currentSnapshot.data();
+        if(duel.status !== "active" || game.duelActiveId !== duelId) return false;
+        const targetNumber = secretSnapshot.data().targetNumber;
+        const outcome = getDuelOutcome(duel, targetNumber);
+        if(!outcome) return false;
+        const { winnerUid, status } = outcome;
+        const duels = duelSnapshots.flatMap((snapshot, index) =>
+            snapshot.exists()
+                ? [{ id: duelEntries[index].id, ...snapshot.data() }]
+                : []
+        ).map(entry => entry.id === duelId
+            ? { ...entry, status, winnerUid, targetNumber }
+            : entry
+        );
+        const ledger = replayDuelLedger(
+            game.players || [],
+            game.host,
+            duels,
+            Math.round((game.cardCost || 0) * 100)
+        );
+        for(const entry of duels) {
+            if(entry.status === "won") {
+                transaction.update(doc(db, "games", currentRoom, "duels", entry.id), {
+                    ...(entry.id === duelId ? { status, winnerUid, targetNumber } : {}),
+                    transferCents: ledger.transferCentsByDuelId[entry.id] || 0
+                });
+            } else if(entry.id === duelId) {
+                transaction.update(duelRef, { status, winnerUid, targetNumber });
+            }
+        }
+
+        const winnerIndex = (duel.participantUids || []).indexOf(winnerUid);
+        transaction.set(hostViewRef, {
+            status,
+            targetNumber,
+            transferCents: ledger.transferCentsByDuelId[duelId] || 0,
+            winnerUid,
+            winnerName: winnerUid ? duel.participantNames[winnerIndex] : null
+        }, { merge: hostViewSnapshot.exists() });
+        transaction.update(roomRef, {
+            duelActiveId: null,
+            duelBalances: makeBalancesMap(ledger.balancesCents),
+            duelReserveCents: ledger.reserveCents
+        });
+        return true;
+    });
+}
+
+async function finishDuel(duelId) {
+    const finished = await resolveDuel(duelId);
+    if(!finished) {
+        setTimeout(() => {
+            if(displayedDuelId === duelId) finishRequestedDuelId = null;
+        }, 1000);
+    }
 }
 
 function renderDuel(duel, hostView = false) {
@@ -235,11 +701,7 @@ function renderDuel(duel, hostView = false) {
                 optionsContainer.querySelectorAll('button').forEach(option => { option.disabled = true; });
                 statusElement.textContent = "Risposta inviata, attendi il risultato…";
                 try {
-                    await httpsCallable(functions, 'submitDuelAnswer')({
-                        roomId: currentRoom,
-                        duelId: duel.id,
-                        answer: number
-                    });
+                    await submitDuelAnswer(duel.id, number);
                 } catch(error) {
                     answeredDuelId = null;
                     optionsContainer.querySelectorAll('button').forEach(option => { option.disabled = false; });
@@ -264,20 +726,12 @@ function renderDuel(duel, hostView = false) {
             countdown.textContent = `Tempo: ${secondsLeft}`;
             if(secondsLeft === 0 && finishRequestedDuelId !== duel.id) {
                 finishRequestedDuelId = duel.id;
-                httpsCallable(functions, 'finishDuel')({ roomId: currentRoom, duelId: duel.id })
-                    .then(result => {
-                        if(result.data.status === "active") {
-                            setTimeout(() => {
-                                if(displayedDuelId === duel.id) finishRequestedDuelId = null;
-                            }, Math.max(250, result.data.retryAfterMs || 1000));
-                        }
-                    })
-                    .catch(error => {
-                        console.error("Errore durante la chiusura del duello:", error);
-                        setTimeout(() => {
-                            if(displayedDuelId === duel.id) finishRequestedDuelId = null;
-                        }, 1500);
-                    });
+                finishDuel(duel.id).catch(error => {
+                    console.error("Errore durante la chiusura del duello:", error);
+                    setTimeout(() => {
+                        if(displayedDuelId === duel.id) finishRequestedDuelId = null;
+                    }, 1500);
+                });
             }
         };
         updateCountdown();
@@ -321,7 +775,7 @@ function listenToDuels() {
 
     if(!currentRoom) return;
     if(isHost) {
-        const unsubscribe = onSnapshot(collection(db, "games", currentRoom, "duelHostViews"), snapshot => {
+        const hostViewsUnsubscribe = onSnapshot(collection(db, "games", currentRoom, "duelHostViews"), snapshot => {
             const latest = snapshot.docs
                 .map(duelSnapshot => ({ id: duelSnapshot.id, ...duelSnapshot.data() }))
                 .sort((a, b) => b.drawIndex - a.drawIndex)[0];
@@ -329,7 +783,19 @@ function listenToDuels() {
                 renderDuel(latest, true);
             }
         }, error => showAppError("Non è stato possibile ascoltare il duello.", error));
-        duelUnsubscribers.push(unsubscribe);
+        const duelsUnsubscribe = onSnapshot(collection(db, "games", currentRoom, "duels"), snapshot => {
+            for(const duelSnapshot of snapshot.docs) {
+                const duel = { id: duelSnapshot.id, ...duelSnapshot.data() };
+                const hasAnswers = Object.keys(duel.answersByUid || {}).length > 0;
+                const expired = duel.expiresAt?.toMillis?.() <= Date.now();
+                if(duel.status === "active" && (hasAnswers || expired)) {
+                    resolveDuel(duel.id).catch(error =>
+                        showAppError("Non è stato possibile concludere il duello.", error)
+                    );
+                }
+            }
+        }, error => showAppError("Non è stato possibile ascoltare le risposte del duello.", error));
+        duelUnsubscribers.push(hostViewsUnsubscribe, duelsUnsubscribe);
         return;
     }
 
@@ -366,7 +832,19 @@ function listenToGame() {
         const lastNum = serverDrawn[serverDrawn.length - 1];
 
         if (serverDrawn.length > lastDrawnLength) {
+            const previousDrawnLength = lastDrawnLength;
             lastDrawnLength = serverDrawn.length;
+            if(isHost) {
+                const roomId = currentRoom;
+                for(let index = previousDrawnLength; index < serverDrawn.length; index++) {
+                    if(serverDrawn[index] % 10 !== 0) continue;
+                    const drawIndex = index + 1;
+                    const drawNumber = serverDrawn[index];
+                    duelStartQueue = duelStartQueue
+                        .then(() => startDuelForDraw(roomId, drawIndex, drawNumber))
+                        .catch(error => showAppError("Non è stato possibile avviare il duello.", error));
+                }
+            }
             await animateExtraction(lastNum);
             updateBoardUI(serverDrawn);
         } else {
@@ -542,7 +1020,7 @@ function showFinalClassificone(data) {
     closeBtn.innerText = "Chiudi Stanza";
     closeBtn.onclick = async () => {
         try {
-            await httpsCallable(functions, 'closeRoom')({ roomId: currentRoom });
+            await closeRoom(currentRoom);
             localStorage.removeItem('activeRoom');
             location.reload();
         } catch(error) {
@@ -695,12 +1173,12 @@ async function joinGame(rID, qty, isResume = false) {
         if(!Array.isArray(cardsData)) cardsData = generatePlayerCards(qty);
         let joinResult;
         try {
-            joinResult = await httpsCallable(functions, 'joinRoom')({ roomId: rID, quantity: qty });
+            joinResult = await joinRoom(rID, qty);
         } catch(error) {
             showAppError("Non è stato possibile entrare nella stanza.", error);
             return;
         }
-        const joinedQuantity = joinResult.data.quantity;
+        const joinedQuantity = joinResult.quantity;
         if(joinedQuantity !== qty || cardsData.length !== joinedQuantity) {
             qty = joinedQuantity;
             cardsData = generatePlayerCards(qty);
@@ -789,7 +1267,7 @@ document.getElementById('btn-leave').addEventListener('click', async () => {
 
     const roomId = currentRoom;
     try {
-        await httpsCallable(functions, 'leaveRoom')({ roomId });
+        await leaveRoom(roomId);
     } catch(error) {
         showAppError("Non è stato possibile abbandonare la stanza.", error);
         return;
@@ -812,7 +1290,7 @@ document.getElementById('btn-terminate').addEventListener('click', async () => {
         btn.disabled = true;
         isClosingRoom = true;
         try {
-            await httpsCallable(functions, 'closeRoom')({ roomId });
+            await closeRoom(roomId);
             localStorage.removeItem('activeRoom');
             location.reload();
         } catch(error) {
