@@ -1,6 +1,8 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
 import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
-import { getFirestore, doc, setDoc, getDoc, updateDoc, deleteDoc, runTransaction, arrayUnion, onSnapshot, collection, query, where, limit, increment } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
+import { getFirestore, doc, setDoc, getDoc, updateDoc, arrayUnion, onSnapshot, collection, query, where, limit } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
+import { getFunctions, httpsCallable } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-functions.js";
+import { calculatePrizeAmounts, PRIZE_ORDER, splitPrizeAmount } from "./prizes.js";
 
 const firebaseConfig = {
     apiKey: "AIzaSyBKHBssfqhV1yn6R7s-I7qE9SvB2rVUmO8",
@@ -15,6 +17,7 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app);
+const functions = getFunctions(app);
 const provider = new GoogleAuthProvider();
 
 let currentRoom = null;
@@ -22,9 +25,12 @@ let isHost = false;
 let isClosingRoom = false;
 let lastDrawnLength = 0;
 let lastWinnerKey = "";
-
-const PRIZE_ORDER = ['ambo', 'terna', 'quaterna', 'cinquina', 'tombola', 'tombolino'];
-const PRIZE_PERCENTAGES = { ambo: 0.08, terna: 0.12, quaterna: 0.16, cinquina: 0.20, tombola: 0.24, tombolino: 0.2 };
+let duelUnsubscribers = [];
+let duelCountdownInterval = null;
+let duelCloseTimeout = null;
+let displayedDuelId = null;
+let answeredDuelId = null;
+let finishRequestedDuelId = null;
 
 const BOARD_BLOCKS = [
     [1,2,3,4,5, 11,12,13,14,15, 21,22,23,24,25],
@@ -54,7 +60,7 @@ async function checkActiveSession() {
             const snap = await getDoc(doc(db, "games", saved));
             if (snap.exists() && snap.data().status !== "finished") {
                 const qty = localStorage.getItem(`cards_${saved}`) || 1;
-                joinGame(saved, parseInt(qty), true);
+                await joinGame(saved, parseInt(qty), true);
             } else {
                 localStorage.removeItem('activeRoom');
             }
@@ -63,16 +69,25 @@ async function checkActiveSession() {
 }
 
 // --- UI PREMI & ECONOMIA ---
+function totalPotCents(data) {
+    return Math.round((data.cardCost || 0) * 100) * (data.totalCardsSold || 0);
+}
+
+function classicPrizePot(data) {
+    return Math.max(0, totalPotCents(data) - (data.duelReserveCents || 0)) / 100;
+}
+
 function updatePrizeUI(data) {
-    const totalPot = (data.cardCost || 0) * (data.totalCardsSold || 0);
+    const totalPot = totalPotCents(data) / 100;
     document.getElementById('total-pot').innerText = `€${totalPot.toFixed(2)}`;
+    document.getElementById('duel-fund').innerText =
+        `€${((data.duelReserveCents || 0) / 100).toFixed(2)}`;
 
     const container = document.getElementById('prizes-list');
     if (!container) return;
     container.innerHTML = '';
 
-    // Calcola importi arrotondati a multipli di 0.10 mantenendo il totale
-    const prizeAmounts = calculatePrizeAmounts(totalPot);
+    const prizeAmounts = calculatePrizeAmounts(classicPrizePot(data));
 
     PRIZE_ORDER.forEach((p, i) => {
         const val = prizeAmounts[p].toFixed(2);
@@ -83,58 +98,31 @@ function updatePrizeUI(data) {
     });
 }
 
-function calculatePrizeAmounts(totalPot) {
-    const amounts = {};
-    let remainingPot = totalPot;
-
-    // Calcola importi per tutti i premi tranne l'ultimo
-    for (let i = 0; i < PRIZE_ORDER.length - 1; i++) {
-        const prize = PRIZE_ORDER[i];
-        const theoretical = totalPot * PRIZE_PERCENTAGES[prize];
-        // Arrotonda al multiplo di 0.10 più vicino
-        amounts[prize] = Math.round(theoretical * 10) / 10;
-        remainingPot -= amounts[prize];
-    }
-
-    // L'ultimo premio prende il rimanente per mantenere il totale esatto
-    const lastPrize = PRIZE_ORDER[PRIZE_ORDER.length - 1];
-    amounts[lastPrize] = Math.round(remainingPot * 10) / 10;
-
-    return amounts;
-}
-
 function updatePlayersList(gameData) {
     const players = gameData.players || [];
     const container = document.getElementById('players-list');
     container.innerHTML = '<h4>Giocatori:</h4>';
 
-    const totalPot = (gameData.cardCost || 0) * (gameData.totalCardsSold || 0);
-    const prizeAmounts = calculatePrizeAmounts(totalPot);
+    const prizeAmounts = calculatePrizeAmounts(classicPrizePot(gameData));
 
     players.forEach(p => {
-        const totalWon = calculatePlayerTotalWon(p.name, gameData.winners || {}, prizeAmounts);
+        const prizeWon = calculatePlayerTotalWon(p.name, gameData.winners || {}, prizeAmounts);
+        const duelBalance = (gameData.duelBalances?.[p.uid] || 0) / 100;
+        const totalWon = prizeWon + duelBalance;
         const div = document.createElement('div');
         div.className = 'player-item';
-        div.innerHTML = `${p.name} <span>(${p.cards} cartelle) - Vincite: €${totalWon.toFixed(2)}</span>`;
+        div.innerHTML = `${p.name} <span>(${p.cards} cartelle) - Premi: €${prizeWon.toFixed(2)} · Duello: €${duelBalance.toFixed(2)} · Totale: €${totalWon.toFixed(2)}</span>`;
         container.appendChild(div);
     });
-}
-
-function countParticipantCards(players, hostUid, hostName) {
-    return players.reduce((total, player) => {
-        const isHost = player.uid
-            ? player.uid === hostUid
-            : player.name === hostName;
-        return total + (isHost ? 0 : (player.cards || 0));
-    }, 0);
 }
 
 function calculatePlayerTotalWon(playerName, winners, prizeAmounts) {
     let total = 0;
     PRIZE_ORDER.forEach(prize => {
         const prizeWinners = winners[prize] || [];
-        if (prizeWinners.includes(playerName)) {
-            total += prizeAmounts[prize] / prizeWinners.length;
+        const winnerIndex = prizeWinners.indexOf(playerName);
+        if (winnerIndex !== -1) {
+            total += splitPrizeAmount(prizeAmounts[prize], prizeWinners)[winnerIndex].amount;
         }
     });
     return total;
@@ -172,24 +160,17 @@ function addBlockToggles(data) {
     // Add listeners
     container.querySelectorAll('input').forEach(input => {
         input.addEventListener('change', async () => {
-            const blockIdx = parseInt(input.getAttribute('data-block'));
-            const snap = await getDoc(doc(db, "games", currentRoom));
-            const gameData = snap.data();
-            let activeBlocks = gameData.activeBlocks || [];
-            if(input.checked) {
-                if(!activeBlocks.includes(blockIdx)) activeBlocks.push(blockIdx);
-            } else {
-                activeBlocks = activeBlocks.filter(b => b !== blockIdx);
+            const activeBlocks = Array.from(container.querySelectorAll('input:checked'))
+                .map(checkbox => parseInt(checkbox.getAttribute('data-block')));
+            try {
+                await httpsCallable(functions, 'updateHostActiveBlocks')({
+                    roomId: currentRoom,
+                    activeBlocks
+                });
+            } catch(error) {
+                input.checked = !input.checked;
+                showAppError("Non è stato possibile aggiornare le cartelle attive.", error);
             }
-            const players = (gameData.players || []).map(player => {
-                const isHost = player.uid
-                    ? player.uid === gameData.host
-                    : player.name === auth.currentUser.displayName;
-                return isHost ? { ...player, cards: activeBlocks.length } : player;
-            });
-            const totalCardsSold = activeBlocks.length
-                + countParticipantCards(players, gameData.host, auth.currentUser.displayName);
-            await updateDoc(doc(db, "games", currentRoom), { activeBlocks, players, totalCardsSold });
         });
     });
 }
@@ -199,6 +180,172 @@ function updateBlockToggles(activeBlocks) {
     toggles.forEach((input, i) => {
         input.checked = activeBlocks.includes(i);
     });
+}
+
+function showAppError(message, error) {
+    document.getElementById('room-error-title').textContent = "Ops, qualcosa è andato storto";
+    document.getElementById('room-error-message').textContent = message;
+    document.getElementById('room-error-details').textContent =
+        error instanceof Error ? error.message : String(error || "Errore sconosciuto");
+    document.getElementById('room-error-overlay').classList.remove('hidden');
+}
+
+function stopDuelTimers() {
+    if(duelCountdownInterval) clearInterval(duelCountdownInterval);
+    if(duelCloseTimeout) clearTimeout(duelCloseTimeout);
+    duelCountdownInterval = null;
+    duelCloseTimeout = null;
+}
+
+function renderDuel(duel, hostView = false) {
+    const overlay = document.getElementById('duel-overlay');
+    const hostTarget = document.getElementById('duel-host-target');
+    const playerOptions = document.getElementById('duel-player-options');
+    const optionsContainer = document.getElementById('duel-options');
+    const statusElement = document.getElementById('duel-status');
+
+    if(duel.status !== "active" && displayedDuelId !== duel.id) return;
+    if(displayedDuelId !== duel.id) {
+        stopDuelTimers();
+        displayedDuelId = duel.id;
+        answeredDuelId = null;
+        finishRequestedDuelId = null;
+    }
+
+    document.getElementById('duel-title').textContent = "DUELLO DEL DECIMO";
+    document.getElementById('duel-message').textContent =
+        `${duel.participantNames.join(" contro ")} · estrazione ${duel.drawNumber}`;
+
+    hostTarget.classList.toggle('hidden', !hostView);
+    playerOptions.classList.toggle('hidden', hostView);
+    if(hostView) {
+        document.getElementById('duel-target-number').textContent = duel.targetNumber;
+    } else {
+        optionsContainer.replaceChildren();
+        const alreadyAnswered = Object.hasOwn(duel.answersByUid || {}, auth.currentUser.uid);
+        for(const number of duel.options) {
+            const button = document.createElement('button');
+            button.className = 'duel-option';
+            button.type = 'button';
+            button.textContent = number;
+            button.disabled = duel.status !== "active" || alreadyAnswered || answeredDuelId === duel.id;
+            button.addEventListener('click', async () => {
+                if(answeredDuelId === duel.id) return;
+                answeredDuelId = duel.id;
+                optionsContainer.querySelectorAll('button').forEach(option => { option.disabled = true; });
+                statusElement.textContent = "Risposta inviata, attendi il risultato…";
+                try {
+                    await httpsCallable(functions, 'submitDuelAnswer')({
+                        roomId: currentRoom,
+                        duelId: duel.id,
+                        answer: number
+                    });
+                } catch(error) {
+                    answeredDuelId = null;
+                    optionsContainer.querySelectorAll('button').forEach(option => { option.disabled = false; });
+                    showAppError("Non è stato possibile inviare la risposta al duello.", error);
+                }
+            });
+            optionsContainer.appendChild(button);
+        }
+    }
+
+    const countdown = document.getElementById('duel-countdown');
+    if(duel.status === "active") {
+        statusElement.textContent = hostView
+            ? `Sfida in corso: ${duel.participantNames.join(" e ")}`
+            : Object.hasOwn(duel.answersByUid || {}, auth.currentUser.uid)
+                ? "Risposta inviata, attendi l'avversario."
+                : "Tocca il numero corretto il più velocemente possibile!";
+
+        const expiresAt = duel.expiresAt?.toMillis?.() || Date.now();
+        const updateCountdown = () => {
+            const secondsLeft = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+            countdown.textContent = `Tempo: ${secondsLeft}`;
+            if(secondsLeft === 0 && finishRequestedDuelId !== duel.id) {
+                finishRequestedDuelId = duel.id;
+                httpsCallable(functions, 'finishDuel')({ roomId: currentRoom, duelId: duel.id })
+                    .then(result => {
+                        if(result.data.status === "active") {
+                            setTimeout(() => {
+                                if(displayedDuelId === duel.id) finishRequestedDuelId = null;
+                            }, Math.max(250, result.data.retryAfterMs || 1000));
+                        }
+                    })
+                    .catch(error => {
+                        console.error("Errore durante la chiusura del duello:", error);
+                        setTimeout(() => {
+                            if(displayedDuelId === duel.id) finishRequestedDuelId = null;
+                        }, 1500);
+                    });
+            }
+        };
+        updateCountdown();
+        if(duelCountdownInterval) clearInterval(duelCountdownInterval);
+        duelCountdownInterval = setInterval(updateCountdown, 250);
+        overlay.classList.remove('hidden');
+        return;
+    }
+
+    countdown.textContent = "";
+    if(duel.status === "won") {
+        const winnerName = duel.winnerName
+            || duel.participantNames[duel.participantUids.indexOf(duel.winnerUid)];
+        const transfer = ((duel.transferCents || 0) / 100).toFixed(2);
+        statusElement.textContent =
+            `${winnerName} vince €${transfer}! Il numero era ${duel.targetNumber}.`;
+    } else if(duel.status === "void") {
+        statusElement.textContent = "Duello annullato: un partecipante ha abbandonato la stanza.";
+    } else {
+        statusElement.textContent = duel.status === "missed"
+            ? `Nessuna risposta corretta. Il numero era ${duel.targetNumber}.`
+            : `Tempo scaduto. Il numero era ${duel.targetNumber}.`;
+    }
+    if(duelCountdownInterval) clearInterval(duelCountdownInterval);
+    duelCountdownInterval = null;
+    overlay.classList.remove('hidden');
+    if(!duelCloseTimeout) {
+        duelCloseTimeout = setTimeout(() => {
+            overlay.classList.add('hidden');
+            displayedDuelId = null;
+            duelCloseTimeout = null;
+        }, 5000);
+    }
+}
+
+function listenToDuels() {
+    duelUnsubscribers.forEach(unsubscribe => unsubscribe());
+    duelUnsubscribers = [];
+    stopDuelTimers();
+    displayedDuelId = null;
+
+    if(!currentRoom) return;
+    if(isHost) {
+        const unsubscribe = onSnapshot(collection(db, "games", currentRoom, "duelHostViews"), snapshot => {
+            const latest = snapshot.docs
+                .map(duelSnapshot => ({ id: duelSnapshot.id, ...duelSnapshot.data() }))
+                .sort((a, b) => b.drawIndex - a.drawIndex)[0];
+            if(latest?.status === "active" || latest?.id === displayedDuelId) {
+                renderDuel(latest, true);
+            }
+        }, error => showAppError("Non è stato possibile ascoltare il duello.", error));
+        duelUnsubscribers.push(unsubscribe);
+        return;
+    }
+
+    const participantQuery = query(
+        collection(db, "games", currentRoom, "duels"),
+        where("participantUids", "array-contains", auth.currentUser.uid)
+    );
+    const unsubscribe = onSnapshot(participantQuery, snapshot => {
+        const latest = snapshot.docs
+            .map(duelSnapshot => ({ id: duelSnapshot.id, ...duelSnapshot.data() }))
+            .sort((a, b) => b.drawIndex - a.drawIndex)[0];
+        if(latest?.status === "active" || latest?.id === displayedDuelId) {
+            renderDuel(latest);
+        }
+    }, error => showAppError("Non è stato possibile ascoltare il duello.", error));
+    duelUnsubscribers.push(unsubscribe);
 }
 
 function listenToGame() {
@@ -212,6 +359,8 @@ function listenToGame() {
         }
 
         updatePrizeUI(data);
+        document.getElementById('my-duel-balance').textContent =
+            `Saldo duello: €${((data.duelBalances?.[auth.currentUser.uid] || 0) / 100).toFixed(2)}`;
 
         const serverDrawn = data.drawn || [];
         const lastNum = serverDrawn[serverDrawn.length - 1];
@@ -268,15 +417,13 @@ function updateBoardUI(drawnNumbers) {
 }
 
 async function handlePrizes(data) {
-    const totalPot = (data.cardCost || 0) * (data.totalCardsSold || 0);
     const idx = data.currentPrizeIndex ?? 0;
     const prizeGoal = PRIZE_ORDER[idx];
+    if (!prizeGoal) return;
     const winners = data.winners[prizeGoal] || [];
 
-    // Usa gli importi calcolati (arrotondati) invece delle percentuali teoriche
-    const prizeAmounts = calculatePrizeAmounts(totalPot);
+    const prizeAmounts = calculatePrizeAmounts(classicPrizePot(data));
     const totalPrizeVal = prizeAmounts[prizeGoal];
-    const individualWin = winners.length > 0 ? (totalPrizeVal / winners.length).toFixed(2) : totalPrizeVal.toFixed(2);
 
     let won = false;
     document.querySelectorAll('.tombola-card').forEach(c => {
@@ -296,7 +443,7 @@ async function handlePrizes(data) {
         pAnnouncer.innerHTML = `Vinti: €${totalPrizeVal.toFixed(2)} (${winners.join(', ')})`;
         pAnnouncer.style.background = "#10b981";
         
-        showWinnerOverlay(prizeGoal, winners, individualWin);
+        showWinnerOverlay(prizeGoal, splitPrizeAmount(totalPrizeVal, winners));
 
         if(isHost && idx < 5) {
              setTimeout(async () => {
@@ -315,8 +462,8 @@ async function handlePrizes(data) {
     }
 }
 
-function showWinnerOverlay(prize, winnersList, amount) {
-    const currentKey = `${prize}-${winnersList.length}`;
+function showWinnerOverlay(prize, winnerShares) {
+    const currentKey = `${prize}-${winnerShares.map(winner => winner.name).join('|')}`;
     if(lastWinnerKey === currentKey) return;
     lastWinnerKey = currentKey;
 
@@ -327,24 +474,35 @@ function showWinnerOverlay(prize, winnersList, amount) {
 
     const overlay = document.getElementById('winner-overlay');
     document.getElementById('win-title').innerText = prize.toUpperCase() + "!";
-    document.getElementById('win-names').innerHTML = `
-        <div style="font-size: 1.5rem; font-weight: 800; margin-bottom: 10px;">Vinti €${amount}!</div>
-        <small>Vincitori: ${winnersList.join(", ")}</small>
-    `;
+    const namesContainer = document.getElementById('win-names');
+    namesContainer.replaceChildren();
+
+    const total = winnerShares.reduce((sum, winner) => sum + winner.amount, 0);
+    const totalLabel = document.createElement('div');
+    totalLabel.style.cssText = "font-size: 1.5rem; font-weight: 800; margin-bottom: 10px;";
+    totalLabel.textContent = `Premio totale: €${total.toFixed(2)}`;
+    namesContainer.appendChild(totalLabel);
+
+    const sharesList = document.createElement('div');
+    sharesList.textContent = winnerShares
+        .map(winner => `${winner.name}: €${winner.amount.toFixed(2)}`)
+        .join(" · ");
+    namesContainer.appendChild(sharesList);
 
     overlay.classList.remove('hidden');
     setTimeout(() => { overlay.classList.add('hidden'); }, 7000);
 }
 
 function showFinalClassificone(data) {
-    const totalPot = (data.cardCost || 0) * (data.totalCardsSold || 0);
-    const prizeAmounts = calculatePrizeAmounts(totalPot);
+    const totalPot = totalPotCents(data) / 100;
+    const prizeAmounts = calculatePrizeAmounts(classicPrizePot(data));
 
     // Crea lista completa dei giocatori con i totali vinti
     const players = data.players || [];
     const playerStats = players.map(p => ({
         name: p.name,
         totalWon: calculatePlayerTotalWon(p.name, data.winners || {}, prizeAmounts)
+            + ((data.duelBalances?.[p.uid] || 0) / 100)
     }));
 
     // Ordina per importo vinto (decrescente)
@@ -383,8 +541,13 @@ function showFinalClassificone(data) {
     const closeBtn = document.querySelector('#winner-overlay button');
     closeBtn.innerText = "Chiudi Stanza";
     closeBtn.onclick = async () => {
-        await updateDoc(doc(db, "games", currentRoom), { status: "finished" });
-        location.reload();
+        try {
+            await httpsCallable(functions, 'closeRoom')({ roomId: currentRoom });
+            localStorage.removeItem('activeRoom');
+            location.reload();
+        } catch(error) {
+            showAppError("Non è stato possibile chiudere la stanza.", error);
+        }
     };
 
     overlay.classList.remove('hidden');
@@ -493,10 +656,11 @@ async function showBlockSelectionModal(cost) {
             host: auth.currentUser.uid, drawn: [], status: "playing",
             winners: { ambo:[], terna:[], quaterna:[], cinquina:[], tombola:[], tombolino:[] },
             currentPrizeIndex: 0, cardCost: cost, activeBlocks, totalCardsSold: activeBlocks.length,
-            players: [{uid: auth.currentUser.uid, name: auth.currentUser.displayName, cards: activeBlocks.length}]
+            players: [{uid: auth.currentUser.uid, name: auth.currentUser.displayName, cards: activeBlocks.length}],
+            duelReserveCents: 0, duelBalances: {}, duelActiveId: null
         });
         modal.remove();
-        joinGame(rID, 0);
+        await joinGame(rID, 0);
     });
 }
 
@@ -507,6 +671,10 @@ async function joinGame(rID, qty, isResume = false) {
 
     currentRoom = rID;
     isHost = snap.data().host === auth.currentUser.uid;
+    if(!isHost && (!Number.isInteger(qty) || qty < 1 || qty > 6)) {
+        showAppError("Scegli da 1 a 6 cartelle.", "Numero di cartelle non valido.");
+        return;
+    }
 
     // Check if already joined this room
     const storedCardsData = localStorage.getItem(`cardsData_${rID}`);
@@ -515,44 +683,31 @@ async function joinGame(rID, qty, isResume = false) {
         qty = parseInt(localStorage.getItem(`cards_${rID}`)) || 1;
     }
 
-    if(!isHost && !isResume) {
-        const cardsData = [];
-        for(let i=0; i<qty; i++) {
-            const cardData = Array(27).fill(null);
-            const used = new Set();
-            for(let r=0; r<3; r++){
-                let ps = [];
-                while(ps.length<5){
-                    let p=Math.floor(Math.random()*9);
-                    if(!ps.includes(p)) ps.push(p);
-                }
-                ps.sort().forEach(p => {
-                    let min = p === 0 ? 1 : (p * 10);
-                    let max = (p * 10) + 9;
-                    if (p===8) max = 90;
-                    let n;
-                    do { n = Math.floor(Math.random() * (max - min + 1)) + min; } while(used.has(n));
-                    used.add(n);
-                    cardData[r*9+p] = n;
-                });
-            }
-            cardsData.push(cardData);
+    if(!isHost) {
+        let cardsData = null;
+        try {
+            cardsData = storedCardsData ? JSON.parse(storedCardsData) : null;
+        } catch(error) {
+            console.warn("Cartelle salvate localmente non valide; ne genero di nuove.", error);
+            cardsData = null;
         }
-        await updateDoc(doc(db, "games", rID), {
-            totalCardsSold: increment(qty),
-            players: arrayUnion({uid: auth.currentUser.uid, name: auth.currentUser.displayName, cards: qty})
-        });
+
+        if(!Array.isArray(cardsData)) cardsData = generatePlayerCards(qty);
+        let joinResult;
+        try {
+            joinResult = await httpsCallable(functions, 'joinRoom')({ roomId: rID, quantity: qty });
+        } catch(error) {
+            showAppError("Non è stato possibile entrare nella stanza.", error);
+            return;
+        }
+        const joinedQuantity = joinResult.data.quantity;
+        if(joinedQuantity !== qty || cardsData.length !== joinedQuantity) {
+            qty = joinedQuantity;
+            cardsData = generatePlayerCards(qty);
+        }
         localStorage.setItem(`cards_${rID}`, qty);
         localStorage.setItem(`cardsData_${rID}`, JSON.stringify(cardsData));
         renderPlayerCards(cardsData);
-    } else if(!isHost && isResume) {
-        const storedData = localStorage.getItem(`cardsData_${rID}`);
-        if(storedData) {
-            renderPlayerCards(JSON.parse(storedData));
-        } else {
-            // Fallback, but shouldn't happen
-            renderPlayerCards([]);
-        }
     }
 
     localStorage.setItem('activeRoom', rID);
@@ -574,6 +729,34 @@ async function joinGame(rID, qty, isResume = false) {
     document.getElementById('display-room').innerText = rID;
     showScreen('screen-game');
     listenToGame();
+    listenToDuels();
+}
+
+function generatePlayerCards(quantity) {
+    const cardsData = [];
+    for(let i = 0; i < quantity; i++) {
+        const cardData = Array(27).fill(null);
+        const used = new Set();
+        for(let row = 0; row < 3; row++) {
+            const positions = [];
+            while(positions.length < 5) {
+                const position = Math.floor(Math.random() * 9);
+                if(!positions.includes(position)) positions.push(position);
+            }
+            positions.sort().forEach(position => {
+                const min = position === 0 ? 1 : position * 10;
+                const max = position === 8 ? 90 : position * 10 + 9;
+                let number;
+                do {
+                    number = Math.floor(Math.random() * (max - min + 1)) + min;
+                } while(used.has(number));
+                used.add(number);
+                cardData[row * 9 + position] = number;
+            });
+        }
+        cardsData.push(cardData);
+    }
+    return cardsData;
 }
 
 function highlightActiveBlocks(activeBlocks) {
@@ -604,31 +787,17 @@ document.getElementById('btn-extract').addEventListener('click', async () => {
 document.getElementById('btn-leave').addEventListener('click', async () => {
     if(isHost || !currentRoom) return;
 
-    const roomRef = doc(db, "games", currentRoom);
-    await runTransaction(db, async transaction => {
-        const snap = await transaction.get(roomRef);
-        if(!snap.exists()) return;
-
-        const gameData = snap.data();
-        const players = gameData.players || [];
-        const playerIndex = players.findIndex(player => player.uid === auth.currentUser.uid);
-        const legacyPlayerIndex = playerIndex === -1
-            ? players.findIndex(player => !player.uid && player.name === auth.currentUser.displayName)
-            : -1;
-        const indexToRemove = playerIndex === -1 ? legacyPlayerIndex : playerIndex;
-        if(indexToRemove === -1) return;
-
-        const updatedPlayers = players.filter((_, index) => index !== indexToRemove);
-        const activeBlocks = gameData.activeBlocks || [];
-        const totalCardsSold = activeBlocks.length
-            + countParticipantCards(updatedPlayers, gameData.host, auth.currentUser.displayName);
-
-        transaction.update(roomRef, { players: updatedPlayers, totalCardsSold });
-    });
+    const roomId = currentRoom;
+    try {
+        await httpsCallable(functions, 'leaveRoom')({ roomId });
+    } catch(error) {
+        showAppError("Non è stato possibile abbandonare la stanza.", error);
+        return;
+    }
 
     localStorage.removeItem('activeRoom');
-    localStorage.removeItem(`cards_${currentRoom}`);
-    localStorage.removeItem(`cardsData_${currentRoom}`);
+    localStorage.removeItem(`cards_${roomId}`);
+    localStorage.removeItem(`cardsData_${roomId}`);
     location.reload();
 });
 
@@ -639,19 +808,18 @@ document.getElementById('btn-close-room-error').addEventListener('click', () => 
 document.getElementById('btn-terminate').addEventListener('click', async () => {
     if(isHost && currentRoom && confirm("Chiudere e cancellare la stanza per tutti?")) {
         const btn = document.getElementById('btn-terminate');
+        const roomId = currentRoom;
         btn.disabled = true;
         isClosingRoom = true;
         try {
-            await deleteDoc(doc(db, "games", currentRoom));
+            await httpsCallable(functions, 'closeRoom')({ roomId });
             localStorage.removeItem('activeRoom');
             location.reload();
         } catch(error) {
             isClosingRoom = false;
             btn.disabled = false;
             console.error("Errore durante la chiusura della stanza:", error);
-            document.getElementById('room-error-details').textContent =
-                error instanceof Error ? error.message : String(error);
-            document.getElementById('room-error-overlay').classList.remove('hidden');
+            showAppError("Non siamo riusciti a chiudere la stanza. Controlla la connessione e le regole Firebase, poi riprova.", error);
         }
     }
 });
@@ -683,7 +851,9 @@ function openJoinModal(roomId) {
     if(storedCardsData) {
         // Already joined, resume
         const qty = parseInt(localStorage.getItem(`cards_${roomId}`)) || 1;
-        joinGame(roomId, qty, true);
+        joinGame(roomId, qty, true).catch(error =>
+            showAppError("Non è stato possibile rientrare nella stanza.", error)
+        );
     } else {
         // Show modal to choose qty
         document.getElementById('modal-room-code').innerText = roomId;
@@ -693,10 +863,14 @@ function openJoinModal(roomId) {
 
 window.openJoinModal = openJoinModal;
 
-document.getElementById('btn-confirm-join').addEventListener('click', () => {
+document.getElementById('btn-confirm-join').addEventListener('click', async () => {
     const qty = parseInt(document.getElementById('modal-qty').value) || 1;
-    joinGame(document.getElementById('modal-room-code').innerText, qty);
-    document.getElementById('join-modal').classList.add('hidden');
+    try {
+        await joinGame(document.getElementById('modal-room-code').innerText, qty);
+        document.getElementById('join-modal').classList.add('hidden');
+    } catch(error) {
+        showAppError("Non è stato possibile entrare nella stanza.", error);
+    }
 });
 
 document.getElementById('btn-cancel-join').addEventListener('click', () => {

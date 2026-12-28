@@ -20,11 +20,29 @@
             </div>
         </div>
 
+        <div id="duel-overlay" class="hidden" role="dialog" aria-modal="true" aria-labelledby="duel-title">
+            <div class="duel-modal">
+                <span class="material-icons-round duel-icon" aria-hidden="true">bolt</span>
+                <h2 id="duel-title">DUELLO DEL DECIMO</h2>
+                <p id="duel-message"></p>
+                <div id="duel-host-target" class="hidden">
+                    <span>Numero da premere</span>
+                    <strong id="duel-target-number"></strong>
+                </div>
+                <div id="duel-player-options" class="hidden">
+                    <p>Scegli il numero mostrato dall'host:</p>
+                    <div id="duel-options"></div>
+                </div>
+                <p id="duel-countdown" aria-live="polite"></p>
+                <p id="duel-status" aria-live="polite"></p>
+            </div>
+        </div>
+
         <div id="room-error-overlay" class="hidden" role="alertdialog" aria-modal="true" aria-labelledby="room-error-title">
             <div class="room-error-modal">
                 <span class="material-icons-round room-error-icon" aria-hidden="true">error_outline</span>
                 <h2 id="room-error-title">Ops, qualcosa è andato storto</h2>
-                <p>Non siamo riusciti a chiudere la stanza. Controlla la connessione e le regole Firestore, poi riprova.</p>
+                <p id="room-error-message">Controlla la connessione e riprova.</p>
                 <details>
                     <summary>Dettagli dell'errore</summary>
                     <p id="room-error-details"></p>
@@ -103,12 +121,14 @@
             <div class="game-content">
                 <div id="player-area">
                     <h3>Le tue cartelle</h3>
+                    <p id="my-duel-balance" class="duel-fund-display">Saldo duello: €0.00</p>
                     <div id="my-cards-container"></div>
                 </div>
 
                 <div id="board-area">
                     <div class="prize-pool-display">
                         <div class="pot-header">Montepremi Totale: <span id="total-pot">€0.00</span></div>
+                        <div class="duel-fund-display">Fondo duelli: <span id="duel-fund">€0.00</span></div>
                         <div id="prizes-list" class="prizes-grid"></div>
                     </div>
                     <h3>Tabellone</h3>

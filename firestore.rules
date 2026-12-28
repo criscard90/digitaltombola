@@ -1,0 +1,59 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /games/{roomId} {
+      allow read: if request.auth != null;
+
+      allow create: if request.auth != null
+        && request.resource.data.host == request.auth.uid
+        && request.resource.data.status == 'playing'
+        && request.resource.data.keys().hasAll([
+          'host', 'drawn', 'status', 'winners', 'currentPrizeIndex',
+          'cardCost', 'activeBlocks', 'totalCardsSold', 'players',
+          'duelReserveCents', 'duelBalances', 'duelActiveId'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'host', 'drawn', 'status', 'winners', 'currentPrizeIndex',
+          'cardCost', 'activeBlocks', 'totalCardsSold', 'players',
+          'duelReserveCents', 'duelBalances', 'duelActiveId'
+        ]);
+
+      allow update: if request.auth != null
+        && request.resource.data.host == resource.data.host
+        && (
+          (
+            resource.data.host == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['drawn', 'winners', 'currentPrizeIndex'])
+          )
+          ||
+          (
+            request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['winners'])
+          )
+        );
+
+      allow delete: if false;
+
+      match /duels/{duelId} {
+        allow read: if request.auth != null
+          && (
+            get(/databases/$(database)/documents/games/$(roomId)).data.host == request.auth.uid
+            || request.auth.uid in resource.data.participantUids
+          );
+        allow write: if false;
+      }
+
+      match /duelHostViews/{duelId} {
+        allow read: if request.auth != null
+          && get(/databases/$(database)/documents/games/$(roomId)).data.host == request.auth.uid;
+        allow write: if false;
+      }
+
+      match /duelSecrets/{duelId} {
+        allow read, write: if false;
+      }
+    }
+  }
+}
