@@ -26,6 +26,7 @@ let isClosingRoom = false;
 let lastDrawnLength = 0;
 let lastWinnerKey = "";
 let duelStartQueue = Promise.resolve();
+let finalNumberSound = Promise.resolve();
 let duelUnsubscribers = [];
 let duelCountdownInterval = null;
 let duelCloseTimeout = null;
@@ -483,7 +484,10 @@ async function startDuelForDraw(roomId, drawIndex, drawNumber) {
             duelReserveCents
         };
 
-        if(activeDuel?.status === "active" && activeDuel.expiresAt?.toMillis() > now) {
+        if(
+            activeDuel?.status === "preparing" ||
+            (activeDuel?.status === "active" && activeDuel.expiresAt?.toMillis() > now)
+        ) {
             transaction.set(duelRef, {
                 drawIndex,
                 drawNumber,
@@ -532,17 +536,15 @@ async function startDuelForDraw(roomId, drawIndex, drawNumber) {
         const [first, second] = chooseRandom(eligiblePlayers, 2);
         const options = chooseRandom(availableNumbers, 3);
         const targetNumber = options[Math.floor(Math.random() * options.length)];
-        const expiresAt = Timestamp.fromMillis(now + DUEL_DURATION_MS);
         const duelData = {
             drawIndex,
             drawNumber,
             participantUids: [first.uid, second.uid],
             participantNames: [first.name, second.name],
             options,
-            status: "active",
+            status: "preparing",
             answersByUid: {},
-            createdAt: serverTimestamp(),
-            expiresAt
+            createdAt: serverTimestamp()
         };
         transaction.set(duelRef, duelData);
         transaction.set(secretRef, { targetNumber, createdAt: serverTimestamp() });
@@ -552,11 +554,34 @@ async function startDuelForDraw(roomId, drawIndex, drawNumber) {
             participantNames: [first.name, second.name],
             options,
             targetNumber,
-            status: "active",
-            createdAt: serverTimestamp(),
-            expiresAt
+            status: "preparing",
+            createdAt: serverTimestamp()
         });
         transaction.update(roomRef, { ...rootUpdate, duelActiveId: duelId });
+    });
+}
+
+async function activateDuel(roomId, duelId) {
+    const roomRef = doc(db, "games", roomId);
+    const duelRef = doc(db, "games", roomId, "duels", duelId);
+    const hostViewRef = doc(db, "games", roomId, "duelHostViews", duelId);
+
+    return runTransaction(db, async transaction => {
+        const [roomSnapshot, duelSnapshot] = await Promise.all([
+            transaction.get(roomRef),
+            transaction.get(duelRef)
+        ]);
+        if(!roomSnapshot.exists() || !duelSnapshot.exists()) return false;
+        if(
+            roomSnapshot.data().host !== auth.currentUser.uid ||
+            roomSnapshot.data().duelActiveId !== duelId ||
+            duelSnapshot.data().status !== "preparing"
+        ) return false;
+
+        const expiresAt = Timestamp.fromMillis(Date.now() + DUEL_DURATION_MS);
+        transaction.update(duelRef, { status: "active", expiresAt });
+        transaction.update(hostViewRef, { status: "active", expiresAt });
+        return true;
     });
 }
 
@@ -666,12 +691,18 @@ async function finishDuel(duelId) {
 function renderDuel(duel, hostView = false) {
     const overlay = document.getElementById('duel-overlay');
     const hostTarget = document.getElementById('duel-host-target');
+    const targetNumber = document.getElementById('duel-target-number');
     const playerOptions = document.getElementById('duel-player-options');
     const optionsContainer = document.getElementById('duel-options');
     const statusElement = document.getElementById('duel-status');
+    const isNewDuel = displayedDuelId !== duel.id;
 
-    if(duel.status !== "active" && displayedDuelId !== duel.id) return;
-    if(displayedDuelId !== duel.id) {
+    if(
+        duel.status !== "active" &&
+        duel.status !== "preparing" &&
+        displayedDuelId !== duel.id
+    ) return;
+    if(isNewDuel) {
         stopDuelTimers();
         displayedDuelId = duel.id;
         answeredDuelId = null;
@@ -685,7 +716,8 @@ function renderDuel(duel, hostView = false) {
     hostTarget.classList.toggle('hidden', !hostView);
     playerOptions.classList.toggle('hidden', hostView);
     if(hostView) {
-        document.getElementById('duel-target-number').textContent = duel.targetNumber;
+        if(duel.status === "preparing" && isNewDuel) targetNumber.textContent = "";
+        else if(duel.status !== "preparing") targetNumber.textContent = duel.targetNumber;
     } else {
         optionsContainer.replaceChildren();
         const alreadyAnswered = Object.hasOwn(duel.answersByUid || {}, auth.currentUser.uid);
@@ -713,6 +745,18 @@ function renderDuel(duel, hostView = false) {
     }
 
     const countdown = document.getElementById('duel-countdown');
+    if(hostView && duel.status === "preparing") {
+        statusElement.textContent = "Estrazione del numero misterioso...";
+        countdown.textContent = "";
+        overlay.classList.remove('hidden');
+        if(isNewDuel) {
+            animateNumberDisplay(targetNumber, duel.targetNumber)
+                .then(() => activateDuel(currentRoom, duel.id))
+                .catch(error => showAppError("Non è stato possibile rivelare il numero del duello.", error));
+        }
+        return;
+    }
+
     if(duel.status === "active") {
         statusElement.textContent = hostView
             ? `Sfida in corso: ${duel.participantNames.join(" e ")}`
@@ -779,7 +823,7 @@ function listenToDuels() {
             const latest = snapshot.docs
                 .map(duelSnapshot => ({ id: duelSnapshot.id, ...duelSnapshot.data() }))
                 .sort((a, b) => b.drawIndex - a.drawIndex)[0];
-            if(latest?.status === "active" || latest?.id === displayedDuelId) {
+            if(latest?.status === "active" || latest?.status === "preparing" || latest?.id === displayedDuelId) {
                 renderDuel(latest, true);
             }
         }, error => showAppError("Non è stato possibile ascoltare il duello.", error));
@@ -834,6 +878,8 @@ function listenToGame() {
         if (serverDrawn.length > lastDrawnLength) {
             const previousDrawnLength = lastDrawnLength;
             lastDrawnLength = serverDrawn.length;
+            await animateExtraction(lastNum);
+            updateBoardUI(serverDrawn);
             if(isHost) {
                 const roomId = currentRoom;
                 for(let index = previousDrawnLength; index < serverDrawn.length; index++) {
@@ -845,8 +891,6 @@ function listenToGame() {
                         .catch(error => showAppError("Non è stato possibile avviare il duello.", error));
                 }
             }
-            await animateExtraction(lastNum);
-            updateBoardUI(serverDrawn);
         } else {
             updateBoardUI(serverDrawn);
             document.getElementById('last-number').innerText = lastNum || "--";
@@ -859,25 +903,43 @@ function listenToGame() {
 }
 
 function animateExtraction(finalNumber) {
+    return animateNumberDisplay(document.getElementById('last-number'), finalNumber);
+}
+
+function playNumberSound(fileName) {
     return new Promise(resolve => {
-        const el = document.getElementById('last-number');
-        el.classList.add('rolling');
-        if(isHost) {
-            const extractSound = new Audio('extract.mp3');
-            extractSound.play();
+        const sound = new Audio(fileName);
+        sound.addEventListener('ended', resolve, { once: true });
+        sound.addEventListener('error', resolve, { once: true });
+        const handleError = error => {
+            console.warn(`Audio non riprodotto (${fileName}):`, error);
+            resolve();
+        };
+        try {
+            const playback = sound.play();
+            if(playback?.catch) playback.catch(handleError);
+        } catch(error) {
+            handleError(error);
         }
+    });
+}
+
+async function animateNumberDisplay(element, finalNumber) {
+    if(isHost) await finalNumberSound;
+    return new Promise(resolve => {
+        element.classList.add('rolling');
+        if(isHost) playNumberSound('extract.mp3');
         let count = 0;
         const max = 63; // 5 seconds at 80ms intervals
         const interval = setInterval(() => {
-            el.innerText = Math.floor(Math.random() * 90) + 1;
+            element.innerText = Math.floor(Math.random() * 90) + 1;
             count++;
             if(count >= max) {
                 clearInterval(interval);
-                el.innerText = finalNumber;
-                el.classList.remove('rolling');
+                element.innerText = finalNumber;
+                element.classList.remove('rolling');
                 if(isHost) {
-                    const finalSound = new Audio('final.mp3');
-                    finalSound.play();
+                    finalNumberSound = playNumberSound('final.mp3');
                 }
                 resolve();
             }
